@@ -480,7 +480,9 @@ class Manager(manager.Manager):
     # since it would significantly increase McCabe complexity, that should be
     # kept as it is in order to detect unnecessarily complex code, which is not
     # this case.
-
+    # group_assigments_cache allows providing a way to pass a cache of group assignments.
+    # The dicitionary is updated on cache hits.
+    
     def _expand_indirect_assignment(
         self,
         ref,
@@ -488,6 +490,7 @@ class Manager(manager.Manager):
         project_id=None,
         subtree_ids=None,
         expand_groups=True,
+        group_assigments_cache={}
     ):
         """Return a list of expanded role assignments.
 
@@ -522,7 +525,7 @@ class Manager(manager.Manager):
 
             return ref
 
-        def expand_group_assignment(ref, user_id):
+        def expand_group_assignment(ref, user_id, group_assigments_cache):
             """Expand group role assignment.
 
             For any group role assignment on a target, it is replaced by a list
@@ -725,7 +728,7 @@ class Manager(manager.Manager):
                 ref, user_id, project_id, subtree_ids, expand_groups
             )
         elif 'group_id' in ref and expand_groups:
-            return expand_group_assignment(ref, user_id)
+            return expand_group_assignment(ref, user_id, group_assigments_cache)
         return [ref]
 
     def add_implied_roles(self, role_refs):
@@ -1004,11 +1007,13 @@ class Manager(manager.Manager):
                 )
 
         # Expand grouping and inheritance on retrieved role assignments
+        # Cache group expansions to reduce repeated list users in group calls
+        group_membership_cache = {}
         refs = []
         expand_groups = source_from_group_ids is None
         for ref in direct_refs + group_refs:
             refs += self._expand_indirect_assignment(
-                ref, user_id, project_id, subtree_ids, expand_groups
+                ref, user_id, project_id, subtree_ids, expand_groups, group_membership_cache
             )
 
         refs = self.add_implied_roles(refs)

@@ -132,11 +132,13 @@ in
       exec tox -e venv -- python "$@"
     '';
 
-    start.exec = initializeKeystone + ''
+    # Profiles initialize Keystone; these launchers only start the API.
+    start.exec = ''
       exec tox -e venv \
         -- uwsgi \
         --http 127.0.0.1:8000 \
         --master \
+        --die-on-term \
         --processes 1 \
         --lazy-apps \
         --enable-threads \
@@ -145,16 +147,51 @@ in
         "$@"
     '';
 
-    debugger.exec = initializeKeystone + ''
+    # Opt-in cProfile launcher; normal start/debugger remain unprofiled.
+    profiler.exec = ''
+      export KEYSTONE_PROFILE_DIR="''${KEYSTONE_PROFILE_DIR:-${config.devenv.state}/keystone/profiles}"
       exec tox -e venv \
         -- uwsgi \
         --http 127.0.0.1:8000 \
         --master \
+        --die-on-term \
         --processes 1 \
         --lazy-apps \
         --enable-threads \
         --single-interpreter \
-        --eval "import os, debugpy; debugpy.configure(python=os.path.abspath('.tox/venv/bin/python'), subProcess=False); debugpy.listen(('127.0.0.1', 5678)); print('Waiting for Zed on port 5678...', flush=True); debugpy.wait_for_client(); from keystone.server.wsgi import initialize_public_application; application = initialize_public_application()" \
+        --module 'tools.profile_keystone:initialize_public_application()' \
+        "$@"
+    '';
+
+    profile-view = {
+      description = "Open a cProfile file in the SnakeViz browser viewer";
+      packages = [ pkgs.python312Packages.snakeviz ];
+      exec = ''
+        if [ "$#" -lt 1 ]; then
+          echo "Usage: profile-view FILE.prof [snakeviz options]" >&2
+          exit 2
+        fi
+        if [ ! -f "$1" ]; then
+          echo "Profile file not found: $1" >&2
+          exit 2
+        fi
+        exec ${lib.getExe pkgs.python312Packages.snakeviz} --hostname 127.0.0.1 "$@"
+      '';
+    };
+
+    # Keep the debug listener in the worker: a daemonized debugpy adapter can
+    # survive uWSGI shutdown and prevent the next session from binding 5678.
+    debugger.exec = ''
+      exec tox -e venv \
+        -- uwsgi \
+        --http 127.0.0.1:8000 \
+        --master \
+        --die-on-term \
+        --processes 1 \
+        --lazy-apps \
+        --enable-threads \
+        --single-interpreter \
+        --eval "import debugpy; debugpy.configure(subProcess=False); debugpy.listen(('127.0.0.1', 5678), in_process_debug_adapter=True); print('Waiting for Zed on port 5678...', flush=True); debugpy.wait_for_client(); from keystone.server.wsgi import initialize_public_application; application = initialize_public_application()" \
         "$@"
     '';
   };
