@@ -13,8 +13,10 @@
 # under the License.
 
 import copy
+from unittest import mock
 import uuid
 
+from keystone.assignment import core as assignment
 from keystone.common import provider_api
 from keystone.common.resource_options import options as ro_opt
 from keystone import exception
@@ -22,6 +24,293 @@ from keystone.tests import unit
 from keystone.tests.unit import default_fixtures
 
 PROVIDERS = provider_api.ProviderAPIs
+
+
+class GroupMembershipCacheTests(unit.BaseTestCase):
+    def setUp(self):
+        super().setUp()
+        provider_patch = mock.patch.object(assignment, 'PROVIDERS')
+        self.providers = provider_patch.start()
+        self.addCleanup(provider_patch.stop)
+        self.providers.identity_api.list_users_in_group.return_value = [
+            {'id': 'alice'},
+            {'id': 'bob'},
+        ]
+        self.providers.role_api.list_implied_roles.return_value = []
+        # Exercise the manager logic without loading SQL or LDAP backends.
+        self.manager = assignment.Manager.__new__(assignment.Manager)
+        self.manager.driver = mock.Mock()
+
+    def list_effective(self, grants, **kwargs):
+        def list_assignments(**filters):
+            return [
+                grant
+                for grant in grants
+                if bool(grant.get('inherited_to_projects'))
+                == filters['inherited_to_projects']
+            ]
+
+        self.manager.driver.list_role_assignments.side_effect = (
+            list_assignments
+        )
+        params = {
+            'role_id': None,
+            'user_id': None,
+            'group_id': None,
+            'domain_id': None,
+            'project_id': None,
+            'subtree_ids': None,
+            'inherited': None,
+            'source_from_group_ids': None,
+            'strip_domain_roles': False,
+        }
+        params.update(kwargs)
+        return self.manager._list_effective_role_assignments(**params)
+
+    def test_reuses_members_across_roles_and_scopes(self):
+        grants = [
+            {'group_id': 'group', 'role_id': 'reader', 'project_id': 'p1'},
+            {'group_id': 'group', 'role_id': 'member', 'project_id': 'p1'},
+            {'group_id': 'group', 'role_id': 'reader', 'project_id': 'p2'},
+            {'group_id': 'group', 'role_id': 'member', 'domain_id': 'domain'},
+        ]
+        original_grants = copy.deepcopy(grants)
+        results = self.list_effective(grants)
+        expected = []
+        for grant in grants:
+            for user_id in ('alice', 'bob'):
+                ref = copy.deepcopy(grant)
+                ref.pop('group_id')
+                ref['user_id'] = user_id
+                ref['indirect'] = {'group_id': 'group'}
+                expected.append(ref)
+        self.assertEqual(expected, results)
+        self.assertEqual(original_grants, grants)
+        self.providers.identity_api.list_users_in_group.assert_called_once_with(
+            'group'
+        )
+
+    def test_caches_each_group_separately(self):
+        grants = [
+            {'group_id': group_id, 'role_id': role_id, 'project_id': 'project'}
+            for group_id in ('group1', 'group2')
+            for role_id in ('reader', 'member')
+        ]
+        lookup = self.providers.identity_api.list_users_in_group
+        lookup.side_effect = [[{'id': 'alice'}], [{'id': 'bob'}]]
+        results = self.list_effective(grants)
+        self.assertEqual(
+            ['alice', 'alice', 'bob', 'bob'],
+            [ref['user_id'] for ref in results],
+        )
+        self.assertEqual(
+            [mock.call('group1'), mock.call('group2')], lookup.call_args_list
+        )
+
+    def test_caches_empty_memberships(self):
+        grants = [
+            {'group_id': 'group', 'role_id': role_id, 'project_id': 'project'}
+            for role_id in ('reader', 'member')
+        ]
+        self.providers.identity_api.list_users_in_group.return_value = []
+        self.assertEqual([], self.list_effective(grants))
+        self.providers.identity_api.list_users_in_group.assert_called_once_with(
+            'group'
+        )
+
+    def test_caches_missing_groups_as_empty(self):
+        grants = [
+            {'group_id': 'group', 'role_id': role_id, 'project_id': 'project'}
+            for role_id in ('reader', 'member')
+        ]
+        lookup = self.providers.identity_api.list_users_in_group
+        lookup.side_effect = exception.GroupNotFound(group_id='group')
+        self.assertEqual([], self.list_effective(grants))
+        lookup.assert_called_once_with('group')
+
+    def test_does_not_cache_other_errors(self):
+        cache = {}
+        ref = {
+            'group_id': 'group',
+            'role_id': 'reader',
+            'project_id': 'project',
+        }
+        self.providers.identity_api.list_users_in_group.side_effect = (
+            RuntimeError('backend unavailable')
+        )
+        self.assertRaises(
+            RuntimeError,
+            self.manager._expand_indirect_assignment,
+            ref,
+            group_membership_cache=cache,
+        )
+        self.assertEqual({}, cache)
+
+    def test_memberships_are_fresh_for_each_calculation(self):
+        grants = [
+            {'group_id': 'group', 'role_id': role_id, 'project_id': 'project'}
+            for role_id in ('reader', 'member')
+        ]
+        lookup = self.providers.identity_api.list_users_in_group
+        lookup.side_effect = [[{'id': 'alice'}], [{'id': 'bob'}]]
+        first = self.list_effective(grants)
+        second = self.list_effective(grants)
+        self.assertEqual(['alice', 'alice'], [ref['user_id'] for ref in first])
+        self.assertEqual(['bob', 'bob'], [ref['user_id'] for ref in second])
+        self.assertEqual(2, lookup.call_count)
+
+    def test_helper_default_does_not_share_cache(self):
+        ref = {
+            'group_id': 'group',
+            'role_id': 'reader',
+            'project_id': 'project',
+        }
+        lookup = self.providers.identity_api.list_users_in_group
+        lookup.side_effect = [[{'id': 'alice'}], [{'id': 'bob'}]]
+        first = self.manager._expand_indirect_assignment(ref)
+        second = self.manager._expand_indirect_assignment(ref)
+        self.assertEqual('alice', first[0]['user_id'])
+        self.assertEqual('bob', second[0]['user_id'])
+        self.assertEqual(2, lookup.call_count)
+
+    def test_cache_stores_ids_and_results_are_independent(self):
+        cache = {}
+        ref = {'group_id': 'group', 'role_id': 'reader', 'project_id': 'p1'}
+        first = self.manager._expand_indirect_assignment(
+            ref, group_membership_cache=cache
+        )
+        first[0]['role_id'] = 'changed'
+        first[0]['indirect']['group_id'] = 'changed'
+        second = self.manager._expand_indirect_assignment(
+            {'group_id': 'group', 'role_id': 'member', 'project_id': 'p2'},
+            group_membership_cache=cache,
+        )
+        self.assertEqual({'group': ('alice', 'bob')}, cache)
+        self.assertEqual('group', first[1]['indirect']['group_id'])
+        for result in second:
+            self.assertEqual('member', result['role_id'])
+            self.assertEqual('p2', result['project_id'])
+            self.assertEqual({'group_id': 'group'}, result['indirect'])
+        self.providers.identity_api.list_users_in_group.assert_called_once_with(
+            'group'
+        )
+
+    def test_project_inheritance_reuses_members_but_expands_each_grant(self):
+        grants = [
+            {'group_id': 'group', 'role_id': 'reader', 'project_id': 'parent'},
+            {
+                'group_id': 'group',
+                'role_id': 'member',
+                'project_id': 'parent',
+                'inherited_to_projects': 'projects',
+            },
+        ]
+        self.providers.resource_api.list_projects_in_subtree.return_value = [
+            {'id': 'child1'},
+            {'id': 'child2'},
+        ]
+        results = self.list_effective(grants)
+        self.assertEqual(6, len(results))
+        for ref in results[:2]:
+            self.assertEqual('reader', ref['role_id'])
+            self.assertEqual('parent', ref['project_id'])
+            self.assertEqual({'group_id': 'group'}, ref['indirect'])
+        for ref, project_id in zip(
+            results[2:], ('child1', 'child2', 'child1', 'child2')
+        ):
+            self.assertEqual('member', ref['role_id'])
+            self.assertEqual(project_id, ref['project_id'])
+            self.assertEqual(
+                {'group_id': 'group', 'project_id': 'parent'}, ref['indirect']
+            )
+            self.assertNotIn('inherited_to_projects', ref)
+        self.providers.identity_api.list_users_in_group.assert_called_once_with(
+            'group'
+        )
+
+    def test_domain_inheritance_reuses_members_across_roles(self):
+        grants = [
+            {
+                'group_id': 'group',
+                'role_id': role_id,
+                'domain_id': 'domain',
+                'inherited_to_projects': 'projects',
+            }
+            for role_id in ('reader', 'member')
+        ]
+        self.providers.resource_api.list_projects_in_domain.return_value = [
+            {'id': 'p1'},
+            {'id': 'p2'},
+        ]
+        results = self.list_effective(grants)
+        self.assertEqual(8, len(results))
+        self.assertEqual(
+            ['reader'] * 4 + ['member'] * 4,
+            [ref['role_id'] for ref in results],
+        )
+        for ref in results:
+            self.assertEqual(
+                {'group_id': 'group', 'domain_id': 'domain'}, ref['indirect']
+            )
+            self.assertNotIn('domain_id', ref)
+            self.assertNotIn('inherited_to_projects', ref)
+        self.providers.identity_api.list_users_in_group.assert_called_once_with(
+            'group'
+        )
+
+    def test_user_filter_does_not_fetch_members(self):
+        cache = {}
+        ref = {
+            'group_id': 'group',
+            'role_id': 'reader',
+            'project_id': 'parent',
+            'inherited_to_projects': 'projects',
+        }
+        results = self.manager._expand_indirect_assignment(
+            ref,
+            user_id='alice',
+            project_id='child',
+            group_membership_cache=cache,
+        )
+        self.assertEqual(
+            [
+                {
+                    'user_id': 'alice',
+                    'role_id': 'reader',
+                    'project_id': 'child',
+                    'indirect': {'group_id': 'group', 'project_id': 'parent'},
+                }
+            ],
+            results,
+        )
+        self.assertEqual({}, cache)
+        self.providers.identity_api.list_users_in_group.assert_not_called()
+
+    def test_source_group_filter_does_not_expand_members(self):
+        grants = [
+            {
+                'group_id': 'group',
+                'role_id': 'reader',
+                'domain_id': 'domain',
+                'inherited_to_projects': 'projects',
+            }
+        ]
+        self.providers.resource_api.list_projects_in_domain.return_value = [
+            {'id': 'project'}
+        ]
+        results = self.list_effective(grants, source_from_group_ids=['group'])
+        self.assertEqual(
+            [
+                {
+                    'group_id': 'group',
+                    'role_id': 'reader',
+                    'project_id': 'project',
+                    'indirect': {'domain_id': 'domain'},
+                }
+            ],
+            results,
+        )
+        self.providers.identity_api.list_users_in_group.assert_not_called()
 
 
 class RoleTests:

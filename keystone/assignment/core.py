@@ -488,6 +488,7 @@ class Manager(manager.Manager):
         project_id=None,
         subtree_ids=None,
         expand_groups=True,
+        group_membership_cache=None,
     ):
         """Return a list of expanded role assignments.
 
@@ -509,7 +510,13 @@ class Manager(manager.Manager):
         If expand_groups is True then we expand groups out to a list of
         assignments, one for each member of that group.
 
+        group_membership_cache maps group IDs to member user IDs and is shared
+        only within one effective assignment calculation. Each grant still has
+        its own scope, role and inheritance expansion.
+
         """
+        if group_membership_cache is None:
+            group_membership_cache = {}
 
         def create_group_assignment(base_ref, user_id):
             """Create a group assignment from the provided ref."""
@@ -560,23 +567,27 @@ class Manager(manager.Manager):
             if user_id:
                 return [create_group_assignment(ref, user_id=user_id)]
 
-            # Note(prashkre): Try to get the users in a group,
-            # if a group wasn't found in the backend, users are set
-            # as empty list.
-            try:
-                users = PROVIDERS.identity_api.list_users_in_group(
-                    ref['group_id']
+            group_id = ref['group_id']
+            if group_id not in group_membership_cache:
+                # Note(prashkre): A missing group has no effective assignments.
+                try:
+                    users = PROVIDERS.identity_api.list_users_in_group(
+                        group_id
+                    )
+                except exception.GroupNotFound:
+                    LOG.warning(
+                        'Group %(group)s was not found but still has role '
+                        'assignments.',
+                        {'group': group_id},
+                    )
+                    users = []
+                group_membership_cache[group_id] = tuple(
+                    user['id'] for user in users
                 )
-            except exception.GroupNotFound:
-                LOG.warning(
-                    'Group %(group)s was not found but still has role '
-                    'assignments.',
-                    {'group': ref['group_id']},
-                )
-                users = []
 
             return [
-                create_group_assignment(ref, user_id=m['id']) for m in users
+                create_group_assignment(ref, user_id=member_id)
+                for member_id in group_membership_cache[group_id]
             ]
 
         def expand_inherited_assignment(
@@ -1004,11 +1015,18 @@ class Manager(manager.Manager):
                 )
 
         # Expand grouping and inheritance on retrieved role assignments
+        # Reuse memberships across grants, never across calculations.
+        group_membership_cache = {}
         refs = []
         expand_groups = source_from_group_ids is None
         for ref in direct_refs + group_refs:
             refs += self._expand_indirect_assignment(
-                ref, user_id, project_id, subtree_ids, expand_groups
+                ref,
+                user_id,
+                project_id,
+                subtree_ids,
+                expand_groups,
+                group_membership_cache=group_membership_cache,
             )
 
         refs = self.add_implied_roles(refs)
