@@ -13,8 +13,10 @@
 # under the License.
 
 import copy
+from unittest import mock
 import uuid
 
+from keystone.assignment import core as assignment
 from keystone.common import provider_api
 from keystone.common.resource_options import options as ro_opt
 from keystone import exception
@@ -22,6 +24,82 @@ from keystone.tests import unit
 from keystone.tests.unit import default_fixtures
 
 PROVIDERS = provider_api.ProviderAPIs
+
+
+class GroupMembershipCacheTests(unit.BaseTestCase):
+    def setUp(self):
+        super().setUp()
+        provider_patch = mock.patch.object(assignment, 'PROVIDERS')
+        self.providers = provider_patch.start()
+        self.addCleanup(provider_patch.stop)
+        self.providers.role_api.list_implied_roles.return_value = []
+        # Exercise the manager logic without loading SQL or LDAP backends.
+        self.manager = assignment.Manager.__new__(assignment.Manager)
+        self.manager.driver = mock.Mock()
+
+    def list_effective(self, grants):
+        self.manager.driver.list_role_assignments.return_value = grants
+        return self.manager._list_effective_role_assignments(
+            role_id=None,
+            user_id=None,
+            group_id=None,
+            domain_id=None,
+            project_id=None,
+            subtree_ids=None,
+            inherited=False,
+            source_from_group_ids=None,
+            strip_domain_roles=False,
+        )
+
+    def test_reuses_members_only_within_each_calculation(self):
+        grants = [
+            {'group_id': 'group', 'role_id': 'reader', 'project_id': 'p1'},
+            {'group_id': 'group', 'role_id': 'member', 'project_id': 'p2'},
+        ]
+        lookup = self.providers.identity_api.list_users_in_group
+        lookup.side_effect = [[{'id': 'alice'}], [{'id': 'bob'}]]
+        for user_id in ('alice', 'bob'):
+            self.assertEqual(
+                [
+                    {
+                        'user_id': user_id,
+                        'role_id': 'reader',
+                        'project_id': 'p1',
+                        'indirect': {'group_id': 'group'},
+                    },
+                    {
+                        'user_id': user_id,
+                        'role_id': 'member',
+                        'project_id': 'p2',
+                        'indirect': {'group_id': 'group'},
+                    },
+                ],
+                self.list_effective(grants),
+            )
+        self.assertEqual(
+            [mock.call('group'), mock.call('group')], lookup.call_args_list
+        )
+
+    def test_caches_empty_memberships(self):
+        grants = [
+            {'group_id': 'group', 'role_id': role_id, 'project_id': 'project'}
+            for role_id in ('reader', 'member')
+        ]
+        self.providers.identity_api.list_users_in_group.return_value = []
+        self.assertEqual([], self.list_effective(grants))
+        self.providers.identity_api.list_users_in_group.assert_called_once_with(
+            'group'
+        )
+
+    def test_caches_missing_groups_as_empty(self):
+        grants = [
+            {'group_id': 'group', 'role_id': role_id, 'project_id': 'project'}
+            for role_id in ('reader', 'member')
+        ]
+        lookup = self.providers.identity_api.list_users_in_group
+        lookup.side_effect = exception.GroupNotFound(group_id='group')
+        self.assertEqual([], self.list_effective(grants))
+        lookup.assert_called_once_with('group')
 
 
 class RoleTests:
