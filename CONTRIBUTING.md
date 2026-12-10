@@ -16,6 +16,57 @@ git clone https://github.com/sapcc/keystone.git keystone-local-setup
 git switch <branch>
 ```
 
+## Build a modified Keystone image
+
+For testing code changes in Kubernetes, derive a test image from an existing
+`loci-keystone` image instead of rebuilding its OS, dependencies and extensions.
+Requires Python 3, Git, Docker with BuildKit and a running Docker daemon.
+Log in to the registry using your normal credentials first:
+
+```shell
+docker login keppel.eu-de-1.cloud.sap
+python3 tools/build_test_image.py \
+  keppel.eu-de-1.cloud.sap/ccloud/loci-keystone:epoxy-20261118034445 \
+  keppel.eu-de-1.cloud.sap/ccloud/loci-keystone:dev-my-change
+```
+
+The first argument is the upstream image (tag or digest); the second is the
+destination, which must have an explicit, separate test tag. The script pulls
+the upstream, pins its registry digest, reinstalls this checkout's Keystone
+package in `/var/lib/openstack`, then builds and pushes the destination image.
+Use a repository/tag you have permission to push. Existing destination tags
+are overwritten; do not select a release or shared deployment alias.
+
+The snapshot includes modified tracked files and non-ignored untracked files
+under `keystone/`, plus packaging inputs and the SSO callback template. It
+respects working-tree deletions and excludes Git metadata, ignored files,
+local configuration and unrelated directories. Source symlinks are rejected.
+There is no requirement to commit changes first.
+
+The build preserves installed dependencies, custom extensions, configuration,
+startup commands and the upstream container user. Package installation is
+offline and uses the upstream Keystone version for PBR metadata; the image
+labels record the checkout's Git revision and whether the tree was modified.
+Use an upstream from the same Keystone release as your checkout. Dependency
+changes in `requirements.txt` or `custom-requirements.txt` are **not installed**;
+those changes require the regular Loci build. The upstream must already contain
+pip and its packaging tools (including setuptools, wheel and PBR).
+
+The default target is `linux/amd64`, including on Apple Silicon. Override with
+`--platform linux/arm64` only if your upstream and target cluster support it.
+To build/tag locally without pushing, add `--build-only`.
+
+Deploy using the chart's `api.image` and `api.imageTag` settings (and the
+appropriate registry setting if using another registry). Prefer a unique test
+tag for every build to avoid `IfNotPresent` reusing a cached image. Deploy only
+to a test environment; this script does not deploy, migrate or bootstrap it.
+
+Run the script's tests without Docker or registry access:
+
+```shell
+python3 -m unittest tools.test_build_test_image
+```
+
 ## devenv development shell
 
 devenv provides Python 3.12, tox, Git, a C compiler, OpenLDAP, OpenSSL, SASL,
