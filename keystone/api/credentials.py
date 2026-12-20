@@ -75,7 +75,7 @@ def _check_credential_project_scope(token, oslo_context, credential):
             try:
                 ENFORCER.enforce_call(action='admin_required')
                 return
-            except Exception:
+            except exception.ForbiddenAction:
                 pass
         raise exception.ForbiddenAction(
             action=_(
